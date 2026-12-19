@@ -95,6 +95,6 @@ export function bashTerminalOutputMeta(toolCallId: string, data: string) {
   return { terminal_output: { terminal_id: toolCallId, data } }
 }
 
-export function bashTerminalExitMeta(toolCallId: string, exitCode: number) {
-  return { terminal_exit: { terminal_id: toolCallId, exit_code: exitCode, signal: null } }
+export function bashTerminalExitMeta(toolCallId: string, exitCode: number | null, signal: string | null = null) {
+  return { terminal_exit: { terminal_id: toolCallId, exit_code: exitCode, signal } }
 }

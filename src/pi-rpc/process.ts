@@ -4,8 +4,8 @@ import { fileURLToPath } from 'node:url'
 import { getPiAcpCompactionDir } from '../acp/paths.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
 
-function compactionExtensionPath(): string {
-  const built = fileURLToPath(new URL('./compaction-extension.js', import.meta.url))
+function bundledExtensionPath(name: string): string {
+  const built = fileURLToPath(new URL(`./${name}.js`, import.meta.url))
   return existsSync(built) ? built : built.replace(/\.js$/, '.ts')
 }
 
@@ -236,7 +236,13 @@ export class PiRpcProcess {
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
     if (params.summaryWriter) args.push('--no-mcp', '--no-skills', '--no-prompt-templates', '--no-context-files')
-    else args.push('-e', compactionExtensionPath())
+    else
+      args.push(
+        '-e',
+        bundledExtensionPath('compaction-extension'),
+        '-e',
+        bundledExtensionPath('terminal-relay-extension')
+      )
 
     const child = spawn(cmd, args, {
       cwd: params.cwd,

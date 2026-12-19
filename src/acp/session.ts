@@ -19,6 +19,7 @@ import { basename, isAbsolute, relative, resolve as resolvePath } from 'node:pat
 import { promisify } from 'node:util'
 import { PiRpcProcess, PiRpcSpawnError, type PiRpcEvent } from '../pi-rpc/process.js'
 import type { SparePi } from '../pi-rpc/spare.js'
+import { TERMINAL_WIDGET_KEY, type TerminalEvent } from '../pi-rpc/terminal-relay-extension.js'
 import { isTransientCursorSdkAuthError, maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { imageResultText, toolResultToText, withoutImageData } from './translate/pi-tools.js'
@@ -521,6 +522,10 @@ export class PiAcpSession {
   private fileMutationDiffsEmitted = new Set<string>()
   private bashToolCallIds = new Set<string>()
   private bashOutputSnapshots = new Map<string, string>()
+  // Bash cards whose command moved to the background: their terminal stays open until the job exits.
+  private readonly backgroundTerminals = new Set<string>()
+  // A job can exit before pi reports its tool call's end; the exit waits for that.
+  private readonly earlyTerminalExits = new Map<string, TerminalEvent>()
   private readToolCallPaths = new Map<string, string>()
   // Tracks synthetic tool call IDs emitted for subagent child tool calls.
   // Key: `${parentToolCallId}__${subagentCallId}` → syntheticToolCallId
@@ -872,6 +877,15 @@ export class PiAcpSession {
     result: unknown
     isError?: boolean
   }): void {
+    if (params.status === 'completed' && isBackgroundTerminalResult(params.result)) {
+      // The output so far already streamed; the result adds only the agent's handoff notice.
+      this.backgroundTerminals.add(params.toolCallId)
+      this.emit({ sessionUpdate: 'tool_call_update', toolCallId: params.toolCallId, status: 'completed' })
+      const exit = this.earlyTerminalExits.get(params.toolCallId)
+      this.earlyTerminalExits.delete(params.toolCallId)
+      if (exit) this.emitTerminalEvent(exit)
+      return
+    }
     const text = bashResultText(params.result)
     const previous = this.bashOutputSnapshots.get(params.toolCallId) ?? ''
     const delta = bashOutputDelta(previous, text)
@@ -899,6 +913,7 @@ export class PiAcpSession {
     this.fileMutationDiffsEmitted.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
     this.bashOutputSnapshots.delete(toolCallId)
+    this.earlyTerminalExits.delete(toolCallId)
     this.readToolCallPaths.delete(toolCallId)
     // Clean up any subagent tool calls spawned under this parent
     const prefix = `${toolCallId}__`
@@ -975,6 +990,9 @@ export class PiAcpSession {
   }
 
   private async handleProcessExit(code: number | null, signal: NodeJS.Signals | null): Promise<void> {
+    // pi's background jobs die with it.
+    for (const toolCallId of this.backgroundTerminals)
+      this.emitTerminalEvent({ toolCallId, exit: { code: null, signal: 'SIGHUP' } })
     this.clearTurnWatchdog()
     this.clearIdleCompaction()
     void this.background.discard()
@@ -1528,6 +1546,30 @@ export class PiAcpSession {
     await this.maybeEmitTokenStats()
     await this.flushEmits()
     if (this.backgroundHold && !this.inAgentLoop) this.completeTurn('end_turn')
+  }
+
+  /** Output or exit of a command that outlived its bash tool call; see terminal-relay-extension.ts. */
+  private emitTerminalEvent(event: TerminalEvent): void {
+    const { toolCallId } = event
+    if (!this.backgroundTerminals.has(toolCallId) && !this.bashToolCallIds.has(toolCallId)) return
+    if ('data' in event) {
+      if (!event.data) return
+      this.emit({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        _meta: bashTerminalOutputMeta(toolCallId, event.data)
+      })
+      return
+    }
+    if (!this.backgroundTerminals.delete(toolCallId)) {
+      this.earlyTerminalExits.set(toolCallId, event)
+      return
+    }
+    this.emit({
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      _meta: bashTerminalExitMeta(toolCallId, event.exit.code, event.exit.signal)
+    })
   }
 
   private async maybeEmitTokenStats(): Promise<void> {
@@ -2206,6 +2248,18 @@ export class PiAcpSession {
       return
     }
 
+    if (method === 'setWidget' && stringProp(ev, 'widgetKey') === TERMINAL_WIDGET_KEY) {
+      const lines = Array.isArray(ev.widgetLines) ? ev.widgetLines : []
+      for (const line of lines) {
+        try {
+          this.emitTerminalEvent(JSON.parse(String(line)) as TerminalEvent)
+        } catch {
+          // A malformed line only loses that piece of output.
+        }
+      }
+      return
+    }
+
     if (method === 'setStatus') {
       const key = stringProp(ev, 'statusKey')
       if (!key) return
@@ -2635,4 +2689,9 @@ export function toToolKind(toolName: string): ToolKind {
     default:
       return 'other'
   }
+}
+
+function isBackgroundTerminalResult(result: unknown): boolean {
+  const details = (result as { details?: { _backgroundTerminal?: unknown } } | null)?.details
+  return details?._backgroundTerminal === true
 }
